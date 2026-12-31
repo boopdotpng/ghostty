@@ -62,6 +62,7 @@ test {
 
     _ = cursor;
     _ = message;
+    _ = @import("renderer/Math.zig");
     _ = shadertoy;
     _ = size;
     _ = Thread;

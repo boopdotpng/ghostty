@@ -66,7 +66,12 @@ pub const StreamHandler = struct {
     /// CSI or OSC, but it is a private escape sequence that is used
     /// to send commands to the terminal emulator. This is used by
     /// the kitty graphics protocol.
-    apc: terminal.apc.Handler = .{},
+    apc: terminal.apc.Handler = .{
+        .enabled = if (build_config.math)
+            .full
+        else
+            .initMany(&.{ .kitty, .glyph }),
+    },
 
     /// The DCS handler maintains DCS state. DCS is like CSI or OSC,
     /// but requires more stateful parsing. This is used by functionality
@@ -523,6 +528,17 @@ pub const StreamHandler = struct {
                         self.messageWriter(try termio.Message.writeReq(self.alloc, final));
                     }
                 }
+            },
+
+            .math => |*req| switch (req.*) {
+                .support => self.messageWriter(try termio.Message.writeReq(
+                    self.alloc,
+                    @as([]const u8, terminal.apc.math.support_response),
+                )),
+                .register, .clear => {
+                    try self.terminal.mathProtocol(self.alloc, req);
+                    try self.queueRender();
+                },
             },
 
             .glyph => |*glyph_req| {

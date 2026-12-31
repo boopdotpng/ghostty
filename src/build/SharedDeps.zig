@@ -595,6 +595,14 @@ pub fn add(
         }
     }
 
+    // LaTeX layout
+    if (self.config.math) {
+        if (@import("MathLib.zig").create(b, target.result)) |lib| {
+            step.root_module.addObjectFile(lib);
+            try static_libs.append(b.allocator, lib);
+        }
+    }
+
     // cimgui
     if (b.lazyDependency("dcimgui", .{
         .target = target,

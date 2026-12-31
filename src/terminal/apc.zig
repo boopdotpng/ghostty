@@ -3,6 +3,7 @@ const build_options = @import("terminal_options");
 const Allocator = std.mem.Allocator;
 
 pub const glyph = @import("apc/glyph.zig");
+pub const math = @import("apc/math.zig");
 const kitty_gfx = @import("kitty/graphics.zig");
 
 const log = std.log.scoped(.terminal_apc);
@@ -24,11 +25,14 @@ pub const Handler = struct {
     max_bytes: std.EnumMap(Protocol, usize) = .initFullWith(.{
         .kitty = Protocol.defaultMaxBytes(.kitty),
         .glyph = Protocol.defaultMaxBytes(.glyph),
+        .math = Protocol.defaultMaxBytes(.math),
     }),
 
     /// Protocols recognized by this APC handler. When a protocol is absent,
     /// matching APC sequences are ignored and are not reported as unknown.
-    enabled: std.EnumSet(Protocol) = .full,
+    ///
+    /// Math is off by default because it needs a renderer that can draw it.
+    enabled: std.EnumSet(Protocol) = .initMany(&.{ .kitty, .glyph }),
 
     pub fn deinit(self: *Handler) void {
         self.state.deinit();
@@ -95,6 +99,14 @@ pub const Handler = struct {
                         } else {
                             self.state = .ignore;
                         }
+                    } else if (std.mem.eql(u8, str, math.identifier) and
+                        self.enabled.contains(.math))
+                    {
+                        self.state = .{ .math = .init(
+                            alloc,
+                            self.max_bytes.get(.math) orelse
+                                Protocol.defaultMaxBytes(.math),
+                        ) };
                     } else {
                         self.beginUnknown(alloc, str, &.{byte});
                     }
@@ -117,7 +129,9 @@ pub const Handler = struct {
                 // Once the buffered input is no longer a prefix of a known
                 // protocol, it is an unsupported identifier.
                 if (self.unknown_max_bytes > 0 and
-                    byte != glyph.identifier[expected_idx])
+                    byte != glyph.identifier[expected_idx] and
+                    !(self.enabled.contains(.math) and
+                        std.mem.startsWith(u8, math.identifier, id.buf[0..id.len])))
                 {
                     self.beginUnknown(alloc, id.buf[0..id.len], &.{});
                 }
@@ -138,6 +152,12 @@ pub const Handler = struct {
                     self.state = .ignore;
                 };
             } else unreachable,
+
+            .math => |*p| p.feed(byte) catch |err| {
+                log.warn("math protocol error: {}", .{err});
+                p.deinit();
+                self.state = .ignore;
+            },
         }
     }
 
@@ -205,6 +225,15 @@ pub const Handler = struct {
                     };
                     return;
                 } else unreachable,
+
+                .math => |*p| {
+                    p.feedSlice(rem) catch |err| {
+                        log.warn("math protocol error: {}", .{err});
+                        p.deinit();
+                        self.state = .ignore;
+                    };
+                    return;
+                },
             }
         }
     }
@@ -244,6 +273,15 @@ pub const Handler = struct {
 
                 break :glyph_cmd .{ .glyph = command };
             },
+
+            .math => |*p| math_cmd: {
+                const command = p.complete(p.alloc) catch |err| {
+                    log.warn("math protocol error: {}", .{err});
+                    break :math_cmd null;
+                };
+
+                break :math_cmd .{ .math = command };
+            },
         };
     }
 };
@@ -282,6 +320,9 @@ pub const State = union(enum) {
     else
         void,
 
+    /// Math protocol
+    math: math.CommandParser,
+
     /// An unsupported APC retained for the optional unknown callback.
     /// Keep this after recognized protocol states so their tag values and
     /// generated dispatch stay stable when unknown capture is unused.
@@ -291,6 +332,7 @@ pub const State = union(enum) {
         switch (self.*) {
             .inactive, .ignore, .identify => {},
             .unknown => |*v| v.deinit(),
+            .math => |*v| v.deinit(),
             .glyph => |*v| if (comptime build_options.glyph_protocol)
                 v.deinit()
             else
@@ -396,6 +438,7 @@ pub const Unknown = struct {
 pub const Protocol = enum {
     kitty,
     glyph,
+    math,
 
     /// Returns the default maximum bytes for the given protocol.
     pub fn defaultMaxBytes(self: Protocol) usize {
@@ -407,6 +450,8 @@ pub const Protocol = enum {
             // are small, but base64 encoding inflates them. 1 MiB is
             // generous for any single simple-glyph record.
             .glyph => 1 * 1024 * 1024,
+            // Formula source is limited to 4 KiB before base64.
+            .math => 8 * 1024,
         };
     }
 
@@ -434,6 +479,8 @@ pub const Command = union(enum) {
     else
         void,
 
+    math: math.Request,
+
     unknown: Unknown,
 
     pub fn deinit(self: *Command, alloc: Allocator) void {
@@ -448,6 +495,7 @@ pub const Command = union(enum) {
             else
                 unreachable,
 
+            .math => |*v| v.deinit(alloc),
             .unknown => |*v| v.deinit(alloc),
         }
     }
@@ -460,6 +508,33 @@ test "unknown APC command" {
     var h: Handler = .{};
     h.start();
     for ("Xabcdef1234") |c| h.feed(alloc, c);
+    try testing.expect(h.end() == null);
+}
+
+test "math APC command" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    // Off unless enabled.
+    {
+        var h: Handler = .{};
+        h.start();
+        h.feedSlice(alloc, "2211;s");
+        try testing.expect(h.end() == null);
+    }
+
+    var h: Handler = .{ .enabled = .full, .unknown_max_bytes = 16 };
+    h.start();
+    for ("2211;s") |c| h.feed(alloc, c);
+    var cmd = h.end().?;
+    defer cmd.deinit(alloc);
+    try testing.expect(cmd.math == .support);
+
+    // Unterminated and malformed commands don't leak.
+    h.start();
+    h.feedSlice(alloc, "2211;r;id=1");
+    h.start();
+    h.feedSlice(alloc, "2211;r;id=1");
     try testing.expect(h.end() == null);
 }
 

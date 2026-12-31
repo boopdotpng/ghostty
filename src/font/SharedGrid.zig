@@ -49,6 +49,9 @@ glyphs: std.HashMapUnmanaged(GlyphKey, Render, GlyphKey.Context, 80) = .{},
 atlas_grayscale: Atlas,
 atlas_color: Atlas,
 
+/// Math glyphs in the atlas.
+math: font.Math = .{},
+
 /// The underlying resolver for font data, fallbacks, etc. The shared
 /// grid takes ownership of the resolver and will free it.
 resolver: CodepointResolver,
@@ -122,6 +125,7 @@ pub fn init(
 pub fn deinit(self: *SharedGrid, alloc: Allocator) void {
     self.codepoints.deinit(alloc);
     self.glyphs.deinit(alloc);
+    self.math.deinit(alloc);
     self.atlas_grayscale.deinit(alloc);
     self.atlas_color.deinit(alloc);
     self.resolver.deinit(alloc);

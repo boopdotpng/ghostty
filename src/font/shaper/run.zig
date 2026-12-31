@@ -262,7 +262,10 @@ pub const RunIterator = struct {
             }
 
             // If we're a Kitty unicode placeholder then we add a blank.
-            if (cell.codepoint() == terminal.kitty.graphics.unicode.placeholder) {
+            // The renderer draws math tiles itself.
+            if (cell.codepoint() == terminal.kitty.graphics.unicode.placeholder or
+                cell.codepoint() == terminal.apc.math.placeholder)
+            {
                 try self.addCodepoint(&hasher, ' ', @intCast(cluster));
                 continue;
             }
@@ -325,7 +328,8 @@ pub const RunIterator = struct {
     ) !?font.Collection.Index {
         if (cell.isEmpty() or
             cell.codepoint() == 0 or
-            cell.codepoint() == terminal.kitty.graphics.unicode.placeholder)
+            cell.codepoint() == terminal.kitty.graphics.unicode.placeholder or
+            cell.codepoint() == terminal.apc.math.placeholder)
         {
             return try self.opts.grid.getIndex(
                 alloc,

@@ -20,6 +20,7 @@ const isCovering = cellpkg.isCovering;
 const rowNeverExtendBg = @import("row.zig").neverExtendBg;
 const Overlay = @import("Overlay.zig");
 const imagepkg = @import("image.zig");
+const Math = @import("Math.zig");
 const ImageState = imagepkg.State;
 const shadertoy = @import("shadertoy.zig");
 const assert = @import("../quirks.zig").inlineAssert;
@@ -273,6 +274,9 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
         /// The render state we update per loop.
         terminal_state: terminal.RenderState = .empty,
+
+        /// Formulas shown with the math protocol.
+        math: Math = .{},
 
         /// The number of frames since the last terminal state reset.
         /// We reset the terminal state after ~100,000 frames (about 10 to
@@ -863,6 +867,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             }
 
             self.cells.deinit(self.alloc);
+            self.math.deinit(self.alloc);
 
             self.font_shaper.deinit();
             self.font_shaper_cache.deinit(self.alloc);
@@ -1342,6 +1347,9 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             self.font_shaper_cache.deinit(self.alloc);
             self.font_shaper_cache = font_shaper_cache;
 
+            // Formulas refer to the old grid's atlas and size.
+            self.math.invalidate(self.alloc);
+
             // Update cell size.
             self.size.cell = .{
                 .width = metrics.cell_width,
@@ -1523,6 +1531,15 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                         &self.terminal_state,
                     );
                     self.images_rebuilt = true;
+                }
+
+                // Copy newly registered formulas.
+                if (comptime Math.enabled) {
+                    if (self.math.generation != state.terminal.math_formulas.generation) {
+                        self.draw_mutex.lockUncancelable(global.io());
+                        defer self.draw_mutex.unlock(global.io());
+                        try self.math.sync(self.alloc, &state.terminal.math_formulas);
+                    }
                 }
 
                 // Get our OSC8 links we're hovering if we have a mouse.
@@ -2189,6 +2206,9 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             const font_shaper_cache = font.ShaperCache.init();
             self.font_shaper_cache.deinit(self.alloc);
             self.font_shaper_cache = font_shaper_cache;
+
+            // The settings glyphs are rasterized with may have changed.
+            self.math.invalidate(self.alloc);
 
             // Set our new minimum contrast
             self.uniforms.min_contrast = config.min_contrast;
@@ -2940,6 +2960,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             const cells_len = @min(cells_slice.len, self.cells.size.columns);
             const cells_raw = cells_slice.items(.raw);
             const cells_style = cells_slice.items(.style);
+            const cells_grapheme = cells_slice.items(.grapheme);
 
             // On primary screen, we still apply vertical padding
             // extension under certain conditions we feel are safe.
@@ -3281,6 +3302,28 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     );
                 };
 
+                // Tiles of a formula. The shaper sees these as blank.
+                if (comptime Math.enabled) {
+                    if (cell.codepoint() == terminal.apc.math.placeholder and
+                        cell.hasGrapheme())
+                    {
+                        if (terminal.apc.math.Tile.decode(cells_grapheme[x])) |tile| {
+                            self.addMathTile(
+                                @intCast(x),
+                                @intCast(y),
+                                tile,
+                                fg,
+                                alpha,
+                            ) catch |err| {
+                                log.warn(
+                                    "error adding math to cell, will be invalid x={} y={}, err={}",
+                                    .{ x, y, err },
+                                );
+                            };
+                        }
+                    }
+                }
+
                 // If we're at or past the end of our shaper run then
                 // we need to get the next run from the run iterator.
                 if (shaper_cells != null and shaper_cells_i >= shaper_cells.?.len) {
@@ -3471,6 +3514,40 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     @intCast(render.glyph.offset_y),
                 },
             });
+        }
+
+        /// Draw the part of a formula that a cell shows.
+        fn addMathTile(
+            self: *Self,
+            x: terminal.size.CellCountInt,
+            y: terminal.size.CellCountInt,
+            tile: terminal.apc.math.Tile,
+            color: terminal.color.RGB,
+            alpha: u8,
+        ) !void {
+            const cell_width = self.grid_metrics.cell_width;
+            const cell_height = self.grid_metrics.cell_height;
+            for (self.math.quads(
+                self.alloc,
+                self.font_grid,
+                tile.id,
+                self.config.font_thicken,
+                self.config.font_thicken_strength,
+            )) |quad| {
+                const part = Math.crop(quad, tile, cell_width, cell_height) orelse continue;
+                try self.cells.add(self.alloc, .text, .{
+                    .atlas = if (quad.color_atlas) .color else .grayscale,
+                    .bools = .{ .no_min_contrast = quad.color != null },
+                    .grid_pos = .{ @intCast(x), @intCast(y) },
+                    .color = quad.color orelse .{ color.r, color.g, color.b, alpha },
+                    .glyph_pos = .{ part.atlas_x, part.atlas_y },
+                    .glyph_size = .{ part.width, part.height },
+                    .bearings = .{
+                        @intCast(part.x),
+                        @intCast(cell_height - part.y),
+                    },
+                });
+            }
         }
 
         // Add a glyph to the specified cell.

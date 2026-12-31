@@ -1,0 +1,25 @@
+[package]
+name = "ghostty-math"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+description = "LaTeX layout for Ghostty's math protocol, as positioned glyphs, rules and paths"
+
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+# Pinned exactly: applications size formulas with the same layout engine, so
+# both sides must agree on the metrics.
+[dependencies]
+ratex-font = "=0.1.16"
+ratex-katex-fonts = "=0.1.16"
+ratex-layout = "=0.1.16"
+ratex-parser = "=0.1.16"
+ratex-types = "=0.1.16"
+
+[profile.release]
+opt-level = 3
+strip = "debuginfo"
+
+[workspace]

@@ -2312,6 +2312,10 @@ pub const Handler = struct {
                 }
             },
 
+            // Never enabled here: whether math can be drawn depends on the
+            // renderer, which this handler knows nothing about.
+            .math => {},
+
             .glyph => |*glyph_req| if (comptime build_options.glyph_protocol) {
                 const resp = self.terminal.glyphProtocol(alloc, glyph_req);
                 if (resp) |r| resp_block: {

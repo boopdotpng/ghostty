@@ -17,6 +17,7 @@ pub const Message = apprt.surface.Message;
 
 const std = @import("std");
 const builtin = @import("builtin");
+const build_config = @import("build_config.zig");
 const assert = @import("quirks.zig").inlineAssert;
 const Allocator = std.mem.Allocator;
 const ArenaAllocator = std.heap.ArenaAllocator;
@@ -2168,10 +2169,21 @@ pub fn selectionString(self: *Surface, alloc: Allocator) !?[:0]const u8 {
     self.renderer_state.mutex.lockUncancelable(global.io());
     defer self.renderer_state.mutex.unlock(global.io());
     const sel = self.io.terminal.screens.active.selection orelse return null;
-    return try self.io.terminal.screens.active.selectionString(alloc, .{
+    const text = try self.io.terminal.screens.active.selectionString(alloc, .{
         .sel = sel,
         .trim = false,
     });
+    errdefer alloc.free(text);
+    const expanded = try self.expandMath(alloc, text) orelse return text;
+    alloc.free(text);
+    return expanded;
+}
+
+/// Replace math protocol tiles in text from the terminal with the LaTeX they
+/// show, or null if there are none. The terminal must be locked.
+fn expandMath(self: *Surface, alloc: Allocator, text: []const u8) !?[:0]const u8 {
+    if (comptime !build_config.math) return null;
+    return try self.io.terminal.math_formulas.expandText(alloc, text);
 }
 
 /// Returns the pwd of the terminal, if any. This is always copied because
@@ -2354,9 +2366,10 @@ fn copySelectionToClipboards(
             var formatter: ScreenFormatter = .init(self.io.terminal.screens.active, opts);
             formatter.content = .{ .selection = sel };
             try formatter.format(&aw.writer);
+            const text = try aw.toOwnedSliceSentinel(0);
             contents.appendAssumeCapacity(.{
                 .mime = "text/plain",
-                .data = try aw.toOwnedSliceSentinel(0),
+                .data = try self.expandMath(alloc, text) orelse text,
             });
         },
 
@@ -2394,14 +2407,24 @@ fn copySelectionToClipboards(
             });
         },
 
-        .mixed => {
+        .mixed => mixed: {
             // First, generate plain text with codepoint mappings applied
             var formatter: ScreenFormatter = .init(self.io.terminal.screens.active, opts);
             formatter.content = .{ .selection = sel };
             try formatter.format(&aw.writer);
+            const text = try aw.toOwnedSliceSentinel(0);
+            if (try self.expandMath(alloc, text)) |expanded| {
+                // Only the plain text form has the LaTeX, so don't offer
+                // HTML that rich text inputs would prefer to it.
+                contents.appendAssumeCapacity(.{
+                    .mime = "text/plain",
+                    .data = expanded,
+                });
+                break :mixed;
+            }
             contents.appendAssumeCapacity(.{
                 .mime = "text/plain",
-                .data = try aw.toOwnedSliceSentinel(0),
+                .data = text,
             });
 
             assert(aw.written().len == 0);

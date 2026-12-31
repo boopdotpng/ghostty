@@ -21,6 +21,7 @@ const xt_checksum = @import("xt_checksum.zig");
 const csi = @import("csi.zig");
 const hyperlink = @import("hyperlink.zig");
 const glyph = @import("apc/glyph.zig");
+const math = @import("apc/math.zig");
 const kitty = @import("kitty.zig");
 const osc = @import("osc.zig");
 const point = @import("point.zig");
@@ -95,6 +96,9 @@ mouse_shape: mouse.Shape = .text,
 
 /// Per-session Glyph Protocol registrations.
 glyph_glossary: glyph.Glossary = .empty,
+
+/// Formulas registered with the math protocol.
+math_formulas: math.Registry = .empty,
 
 /// Kitty drag and drop protocol (OSC 72) state. Allocated when a client
 /// registers to accept drops (t=a) and freed when it unregisters (t=A),
@@ -248,6 +252,10 @@ pub const Dirty = packed struct {
     /// glyphs can affect already-visible PUA cells, so this requires a full
     /// render-state rebuild.
     glyph_glossary: bool = false,
+
+    /// Set when formulas change, since tiles showing them may already be
+    /// on screen.
+    math: bool = false,
 };
 
 /// Scrolling region is the area of the screen designated where scrolling
@@ -399,6 +407,7 @@ pub fn deinit(self: *Terminal, alloc: Allocator) void {
     self.pwd.deinit(alloc);
     self.title.deinit(alloc);
     self.glyph_glossary.deinit(alloc);
+    self.math_formulas.deinit(alloc);
     if (self.kitty_dnd) |dnd| dnd.destroy(alloc);
     self.* = undefined;
 }
@@ -3931,6 +3940,16 @@ pub fn glyphProtocol(
     return resp;
 }
 
+/// Execute a math protocol command, except for support queries, which only
+/// something that knows about the renderer can answer.
+pub fn mathProtocol(
+    self: *Terminal,
+    alloc: Allocator,
+    req: *const math.Request,
+) Allocator.Error!void {
+    if (try self.math_formulas.execute(alloc, req)) self.flags.dirty.math = true;
+}
+
 /// Set the storage size limit for Kitty graphics across all screens.
 pub fn setKittyGraphicsSizeLimit(
     self: *Terminal,
@@ -5132,6 +5151,7 @@ pub fn fullReset(self: *Terminal) void {
     self.pwd.clearRetainingCapacity();
     self.title.clearRetainingCapacity();
     self.glyph_glossary.clearAndFree(self.gpa());
+    self.math_formulas.clear(self.gpa());
     // A reset only interrupts an in-progress chunked OSC 72 command;
     // drag and drop registration survives, matching kitty.
     if (self.kitty_dnd) |dnd| dnd.chunking = .{};
@@ -17548,4 +17568,50 @@ test "Terminal: eraseDisplay complete at prompt not on last row scrolls" {
     t.eraseDisplay(.complete, false);
 
     try testing.expect(t.screens.active.pages.total_rows > t.screens.active.pages.rows);
+}
+
+test "Terminal: math tiles print, scroll and copy as text" {
+    const alloc = testing.allocator;
+    for ([_]bool{ false, true }) |cluster| {
+        var t = try init(testing.io, alloc, .{ .cols = 6, .rows = 3 });
+        defer t.deinit(alloc);
+        t.modes.set(.grapheme_cluster, cluster);
+        try t.mathProtocol(alloc, &.{ .register = .{
+            .id = 241,
+            .cols = 2,
+            .rows = 2,
+            .display = true,
+            .source = "a+b",
+        } });
+
+        for (0..2) |row| {
+            try t.print('>');
+            for (0..2) |col| {
+                try t.print(math.placeholder);
+                // Row, column, then 241 as 1 + 1 * 240.
+                for ([_]u21{ @intCast(row), @intCast(col), 1, 1 }) |digit| {
+                    try t.print(0xE0100 + digit);
+                }
+            }
+            try testing.expectEqual(3, t.screens.active.cursor.x);
+            t.carriageReturn();
+            try t.linefeed();
+        }
+
+        // Push the first row off the top.
+        try t.linefeed();
+        const cell = t.screens.active.pages.getCell(.{ .active = .{ .x = 2, .y = 0 } }).?;
+        try testing.expectEqual(math.placeholder, cell.cell.codepoint());
+        const tile = math.Tile.decode(cell.node.page().lookupGrapheme(cell.cell).?).?;
+        try testing.expectEqual(math.Tile{ .id = 241, .row = 1, .col = 1 }, tile);
+
+        const text = try t.plainString(alloc);
+        defer alloc.free(text);
+        const copied = (try t.math_formulas.expandText(alloc, text)).?;
+        defer alloc.free(copied);
+        try testing.expect(std.mem.indexOf(u8, copied, "a+b") != null);
+
+        t.fullReset();
+        try testing.expect(t.math_formulas.get(241) == null);
+    }
 }
